@@ -5,6 +5,7 @@ import scala.collection.mutable
 import scala.deriving.Mirror
 
 import shapeless3.deriving.K0
+import shapeless3.deriving.Labelling
 
 import com.choreograph.tyda.Date
 import com.choreograph.tyda.TypeName
@@ -35,6 +36,19 @@ trait SourceSinkTraversal[Args] {
     }(args)
     buffer.toList
   }
+
+  /** Collects the sinks together with the names of the arguments they are
+    * passed in.
+    */
+  final def namedSinks(args: Args): List[NamedSink] = namedSinksAt(None, args)
+
+  /** Collects the named sinks of `args` located at `path`.
+    *
+    * Traversals that do not know the names of their fields name all their sinks
+    * after `path`.
+    */
+  private[table] def namedSinksAt(path: Option[String], args: Args): List[NamedSink] =
+    sinks(args).map(s => NamedSink(path.getOrElse(""), s.sink))
 }
 
 object SourceSinkTraversal {
@@ -71,6 +85,8 @@ object SourceSinkTraversal {
   given option[T: SourceSinkTraversal as inner]: SourceSinkTraversal[Option[T]] with {
     def mapSources(f: SourceMapper): Option[T] => Option[T] = (arg: Option[T]) => arg.map(inner.mapSources(f))
     def mapSinks(f: SinkMapper): Option[T] => Option[T] = (arg: Option[T]) => arg.map(inner.mapSinks(f))
+    override private[table] def namedSinksAt(path: Option[String], arg: Option[T]): List[NamedSink] =
+      arg.toList.flatMap(inner.namedSinksAt(path, _))
   }
 
   given iterable[T: SourceSinkTraversal as inner, C <: Iterable[T]](using
@@ -78,13 +94,29 @@ object SourceSinkTraversal {
   ): SourceSinkTraversal[C] with {
     def mapSources(f: SourceMapper): C => C = (args: C) => factory.fromSpecific(args.map(inner.mapSources(f)))
     def mapSinks(f: SinkMapper): C => C = (args: C) => factory.fromSpecific(args.map(inner.mapSinks(f)))
+    override private[table] def namedSinksAt(path: Option[String], args: C): List[NamedSink] =
+      args
+        .toList
+        .zipWithIndex
+        .flatMap((arg, index) => inner.namedSinksAt(Some(ArgsParser.flag(path, index.toString)), arg))
   }
 
-  given product[T](using inst: K0.ProductInstances[SourceSinkTraversal, T]): SourceSinkTraversal[T] with {
+  given product[T](using
+      inst: K0.ProductInstances[SourceSinkTraversal, T],
+      labelling: Labelling[T]
+  ): SourceSinkTraversal[T] with {
     def mapSources(f: SourceMapper): T => T =
       args => inst.map(args)([t] => (traversal, value) => traversal.mapSources(f)(value))
     def mapSinks(f: SinkMapper): T => T =
       args => inst.map(args)([t] => (traversal, value) => traversal.mapSinks(f)(value))
+    override private[table] def namedSinksAt(path: Option[String], args: T): List[NamedSink] =
+      inst
+        .foldLeft(args)((0, List.empty[NamedSink])) { [t] => (acc, traversal, value) =>
+          val (index, named) = acc
+          val fieldPath = Some(ArgsParser.flag(path, labelling.elemLabels(index)))
+          (index + 1, named ++ traversal.namedSinksAt(fieldPath, value))
+        }
+        ._2
   }
 
   def sum[T](using inst: K0.CoproductInstances[SourceSinkTraversal, T]): SourceSinkTraversal[T] =
@@ -93,6 +125,8 @@ object SourceSinkTraversal {
         args => inst.fold(args)([t <: T] => (traversal, value) => traversal.mapSources(f)(value))
       def mapSinks(f: SinkMapper): T => T =
         args => inst.fold(args)([t <: T] => (traversal, value) => traversal.mapSinks(f)(value))
+      override private[table] def namedSinksAt(path: Option[String], args: T): List[NamedSink] =
+        inst.fold(args)([t <: T] => (traversal, value) => traversal.namedSinksAt(path, value))
     }
 
   inline def derived[T](using m: Mirror.Of[T]): SourceSinkTraversal[T] =
