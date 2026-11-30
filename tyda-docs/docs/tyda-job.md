@@ -167,3 +167,58 @@ class UserEventStatsJobSpec extends AnyFunSuite {
 
 `Source.Test` provides test data, and `Sink.Test` takes a verification function that receives the output.
 For partitioned tables, provide data as `partition -> Seq(...)` pairs.
+
+## Running a job in steps
+
+A job can be split into steps that run as separate applications, so that a failing part can be inspected and rerun
+without rerunning the parts that already succeeded.
+Each sink argument of the job is written by its own step, named after the argument in the same way as its flags.
+A step depends on another step when it reads from the location the other step writes to.
+
+For example, a job that writes daily statistics and then detects anomalies based on the written statistics:
+
+```scala
+final case class StatsJob(
+    date: Date,
+    events: EventTable.Source,
+    dailyStatistics: DailyStatisticsTable.Sink,
+    dailyStatisticsRead: DailyStatisticsTable.Source,
+    anomalies: AnomaliesTable.Sink
+)
+
+object StatsJob extends TydaJob[StatsJob] {
+  override def run(args: StatsJob)(using TydaJobContext): Unit = {
+    computeStatistics(args.events.read(args.date)).write(args.dailyStatistics, DatePartition(args.date))
+    detectAnomalies(args.dailyStatisticsRead.read(args.date)).write(args.anomalies, DatePartition(args.date))
+  }
+}
+```
+
+Print the steps and their dependencies without running the job:
+
+```bash
+spark-submit --class com.example.StatsJob app.jar <job options> --describe-steps
+```
+
+```json
+[
+  {"step": "daily-statistics", "dependsOn": []},
+  {"step": "anomalies", "dependsOn": ["daily-statistics"]}
+]
+```
+
+Run a single step, after the steps it depends on have run:
+
+```bash
+spark-submit --class com.example.StatsJob app.jar <job options> --step anomalies
+```
+
+Without `--step` all steps run in a single application.
+
+Things to keep in mind:
+
+- Each step plans the whole job, so the plan must not depend on data. `collect` is not supported while describing steps.
+- Data should be passed between steps through sinks. A step recomputes everything it does not read from another
+  step's sink, including `cache()`d datasets.
+- Checkpoints are not steps of their own, they are written as part of every step reading them.
+- Use `TydaJob.steps` to test how a job is split into steps.

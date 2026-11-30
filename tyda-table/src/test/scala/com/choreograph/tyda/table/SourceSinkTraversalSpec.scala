@@ -55,6 +55,7 @@ class SourceSinkTraversalSpec extends AnyFunSuite {
   private val sink2 = Table2.sink("sinkPath2")
   private val sink3 = Table3.sink("sinkPath3")
   private val source4 = Table4.source("sourcePath4")
+  private val sink4 = Table4.sink("sinkPath4")
 
   private val args = Args(
     1,
@@ -88,6 +89,20 @@ class SourceSinkTraversalSpec extends AnyFunSuite {
         SinkAndModelName(sink2, TypeName[Model2]),
         SinkAndModelName(sink3, TypeName[Model3])
       ))
+  }
+
+  test("extract sinks with argument names") {
+    val sinks =
+      SourceSinkTraversal[Args].namedSinks(args.copy(sink3 = List(sink3, sink3), sum2 = Sum.T4Sink(sink4)))
+    assert(
+      sinks == List(
+        NamedSink("sink", sink),
+        NamedSink("sink2", sink2),
+        NamedSink("sink3-0", sink3),
+        NamedSink("sink3-1", sink3),
+        NamedSink("sum2-table", sink4)
+      )
+    )
   }
 
   test("modify sources") {
