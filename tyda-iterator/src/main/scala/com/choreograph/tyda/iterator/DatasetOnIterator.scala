@@ -197,7 +197,30 @@ object DatasetOnIterator {
       }
     }
 
-  private final case class TemporaryDirectory(fs: FileSystem, path: Path)
+  /** The temporary directory of an output path. Holding it locks the output
+    * path for writing, and releasing it removes the directory. It can only be
+    * obtained through [[TemporaryDirectory.claim]], so a writer never removes
+    * the temporary directory of another writer.
+    */
+  private final class TemporaryDirectory private (val fs: FileSystem, val path: Path)
+
+  private object TemporaryDirectory {
+
+    /** Fails if `outputPath` already exists or is being written to. */
+    def claim(fs: FileSystem, outputPath: Path): TemporaryDirectory = {
+      def alreadyExists =
+        new RuntimeException(
+          s"Output path $outputPath already exists. Please remove it before writing or choose a different path."
+        )
+      if fs.exists(outputPath) then throw alreadyExists
+      val path = new Path(outputPath, "_temporary")
+      fs.create(new Path(path, "_lock"), false).close()
+      if fs.listStatus(outputPath).exists(_.getPath.getName != path.getName) then
+        fs.delete(path, true)
+        throw alreadyExists
+      new TemporaryDirectory(fs, path)
+    }
+  }
 
   private given Using.Releasable[TemporaryDirectory] = dir => dir.fs.delete(dir.path, true): Unit
 
@@ -207,22 +230,20 @@ object DatasetOnIterator {
     * The file is written into a temporary directory and renamed into place.
     * Readers ignore the temporary directory since its name starts with `_`.
     * Writing to an existing path fails, similar to Spark's behavior when
-    * writing to a path.
+    * writing to a path. The temporary directory is held until the success
+    * marker is written, so that concurrent writers cannot overwrite each
+    * other's output.
     */
   private def writeCompleted(path: String, fileName: String)(write: (FileSystem, Path) => Unit): Unit = {
     val outputPath = new Path(path)
     val fs = outputPath.getFileSystem(new Configuration())
-    if fs.exists(outputPath) then
-      throw new RuntimeException(
-        s"Output path $path already exists. Please remove it before writing or choose a different path."
-      )
-    Using.resource(TemporaryDirectory(fs, new Path(outputPath, "_temporary"))) { temporary =>
+    Using.resource(TemporaryDirectory.claim(fs, outputPath)) { temporary =>
       val temporaryFile = new Path(temporary.path, s"${UUID.randomUUID()}/$fileName")
       write(fs, temporaryFile)
       if !fs.rename(temporaryFile, new Path(outputPath, fileName)) then
         throw new IOException(s"Failed to move $temporaryFile to $outputPath")
+      fs.create(new Path(outputPath, Dataset.SuccessMarker), false).close()
     }
-    fs.create(new Path(outputPath, Dataset.SuccessMarker), false).close()
   }
 
   private def ordFromCodec[T](codec: Codec[T]): Ord[T] =
