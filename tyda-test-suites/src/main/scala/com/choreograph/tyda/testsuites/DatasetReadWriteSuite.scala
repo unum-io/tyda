@@ -284,6 +284,18 @@ trait DatasetReadWriteSuite extends DatasetSuite {
     }
   }
 
+  test("read with a match-all glob ignores the success marker") {
+    if includeReadTests && includeSuccessMarkerTests then {
+      Using.resource(TmpPath(tmpDir, cleanupPath)) { tmpPath =>
+        val values = Seq(1, 2, 3)
+        reference.execute(Dataset.from(values).writeToPath(tmpPath.path, format))
+        assert(successMarker(tmpPath.path).isFile)
+        val read = Dataset.read[Int](tmpPath.path, format, unpivot = false, filenameGlobFilter = "*")
+        checkSame(implementation.collect(read), values).check
+      }: Unit
+    }
+  }
+
   test("read partitions paths") {
     if includeReadTests then {
       Using.resource(TmpPath(tmpDir, cleanupPath)) { tmpPath =>

@@ -125,13 +125,17 @@ object DatasetOnIterator {
   private def aggregate[T, R](input: Iterator[T], agg: Aggregator[T, ?, R]): Option[R] =
     input.map(agg.reduce(agg.zero, _)).reduceOption(agg.merge).map(agg.finish)
 
+  /** Files matching `filenameGlobFilter` in `path`, except hidden files such as
+    * [[Dataset.SuccessMarker]] and checksum files, like Spark does.
+    */
   private def filesMatching(path: String, filenameGlobFilter: String): Iterator[Path] = {
     val conf = new Configuration()
     val hadoopPath = new Path(path, filenameGlobFilter)
     val fs = hadoopPath.getFileSystem(conf)
-    val parquetFiles = fs.globStatus(hadoopPath).iterator.filter(_.isFile).map(_.getPath)
-    parquetFiles.iterator
+    fs.globStatus(hadoopPath).iterator.filter(_.isFile).map(_.getPath).filterNot(isHidden)
   }
+
+  private def isHidden(path: Path): Boolean = path.getName.startsWith("_") || path.getName.startsWith(".")
 
   private def readFromPath[T: Codec](path: String, filenameGlobFilter: String, format: Format): Iterator[T] =
     filesMatching(path, filenameGlobFilter).flatMap(fileReader(format))
