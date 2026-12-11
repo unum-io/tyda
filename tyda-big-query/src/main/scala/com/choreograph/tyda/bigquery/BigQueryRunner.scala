@@ -53,11 +53,9 @@ class BigQueryRunner(args: RunnerArgs.BigQuery) extends Runner {
     validateReadTableSchemas(ds, args.validateSchemas)
     ds match {
       case Dataset.Action.Write(_, path, _) =>
-        val output = BlobId.fromGsUtilUri(path)
+        val successMarker = BlobId.fromGsUtilUri(path + Dataset.SuccessMarker)
         executeQuery(ds)
-        storage.create(
-          BlobInfo.newBuilder(output.getBucket, output.getName + Dataset.SuccessMarker).build()
-        ): Unit
+        storage.create(BlobInfo.newBuilder(successMarker).build()): Unit
       case Dataset.Action.WriteTable(_, _, _) => executeQuery(ds)
     }
   }
