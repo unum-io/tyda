@@ -1,10 +1,14 @@
 package com.choreograph.tyda.iterator
+import java.io.IOException
+import java.util.UUID
+
 import scala.util.Using
 
 import com.github.plokhotnyuk.jsoniter_scala.core.ReaderConfig
 import com.github.plokhotnyuk.jsoniter_scala.core.readFromArray
 import com.github.plokhotnyuk.jsoniter_scala.core.writeToStream
 import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.FileSystem
 import org.apache.hadoop.fs.Path
 import org.apache.hadoop.io.Text
 import org.apache.hadoop.util.LineReader
@@ -121,13 +125,17 @@ object DatasetOnIterator {
   private def aggregate[T, R](input: Iterator[T], agg: Aggregator[T, ?, R]): Option[R] =
     input.map(agg.reduce(agg.zero, _)).reduceOption(agg.merge).map(agg.finish)
 
+  /** Files matching `filenameGlobFilter` in `path`, except hidden files such as
+    * [[Dataset.SuccessMarker]] and checksum files, like Spark does.
+    */
   private def filesMatching(path: String, filenameGlobFilter: String): Iterator[Path] = {
     val conf = new Configuration()
     val hadoopPath = new Path(path, filenameGlobFilter)
     val fs = hadoopPath.getFileSystem(conf)
-    val parquetFiles = fs.globStatus(hadoopPath).iterator.filter(_.isFile).map(_.getPath)
-    parquetFiles.iterator
+    fs.globStatus(hadoopPath).iterator.filter(_.isFile).map(_.getPath).filterNot(isHidden)
   }
+
+  private def isHidden(path: Path): Boolean = path.getName.startsWith("_") || path.getName.startsWith(".")
 
   private def readFromPath[T: Codec](path: String, filenameGlobFilter: String, format: Format): Iterator[T] =
     filesMatching(path, filenameGlobFilter).flatMap(fileReader(format))
@@ -177,26 +185,68 @@ object DatasetOnIterator {
 
   private def writeParquetToPath[T](input: Dataset[T], path: String, codec: Codec[T]): Unit = {
     given Codec[T] = codec
-    val hadoopPath = new Path(path, "data.parquet")
-    Using.resource(CodecParquetWriter[T](hadoopPath))(writer => apply(input).foreach(writer.write))
+    writeCompleted(path, "data.parquet") { (_, filePath) =>
+      Using.resource(CodecParquetWriter[T](filePath))(writer => apply(input).foreach(writer.write))
+    }
   }
 
-  private def writeJsonToPath[T](input: Dataset[T], path: String, codec: Codec[T]): Unit = {
-    /* Check if output directory exists and contains and fail if it does to avoid accidentally overwriting
-     * data. This is similar to Spark's behavior when writing to a path. */
-    val conf = new Configuration()
-    val fs = new Path(path).getFileSystem(conf)
-    if fs.exists(new Path(path)) then
-      throw new RuntimeException(
-        s"Output path $path already exists. Please remove it before writing or choose a different path."
-      )
-    val dataPath = new Path(path, "data.json")
-    Using.resource(fs.create(dataPath)) { outputStream =>
-      val jsonCodec = CodecToJsoniter.create(using codec)
-      apply(input).foreach { value =>
-        writeToStream(value, outputStream)(using jsonCodec)
-        outputStream.write('\n')
+  private def writeJsonToPath[T](input: Dataset[T], path: String, codec: Codec[T]): Unit =
+    writeCompleted(path, "data.json") { (fs, filePath) =>
+      Using.resource(fs.create(filePath, false)) { outputStream =>
+        val jsonCodec = CodecToJsoniter.create(using codec)
+        apply(input).foreach { value =>
+          writeToStream(value, outputStream)(using jsonCodec)
+          outputStream.write('\n')
+        }
       }
+    }
+
+  /** The temporary directory of an output path. Holding it locks the output
+    * path for writing, and releasing it removes the directory. It can only be
+    * obtained through [[TemporaryDirectory.claim]], so a writer never removes
+    * the temporary directory of another writer.
+    */
+  private final class TemporaryDirectory private (val fs: FileSystem, val path: Path)
+
+  private object TemporaryDirectory {
+
+    /** Fails if `outputPath` already exists or is being written to. */
+    def claim(fs: FileSystem, outputPath: Path): TemporaryDirectory = {
+      def alreadyExists =
+        new RuntimeException(
+          s"Output path $outputPath already exists. Please remove it before writing or choose a different path."
+        )
+      if fs.exists(outputPath) then throw alreadyExists
+      val path = new Path(outputPath, "_temporary")
+      fs.create(new Path(path, "_lock"), false).close()
+      if fs.listStatus(outputPath).exists(_.getPath.getName != path.getName) then
+        fs.delete(path, true)
+        throw alreadyExists
+      new TemporaryDirectory(fs, path)
+    }
+  }
+
+  private given Using.Releasable[TemporaryDirectory] = dir => dir.fs.delete(dir.path, true): Unit
+
+  /** Writes `fileName` into `path` such that the file only appears once it is
+    * complete, followed by a [[Dataset.SuccessMarker]].
+    *
+    * The file is written into a temporary directory and renamed into place.
+    * Readers ignore the temporary directory since its name starts with `_`.
+    * Writing to an existing path fails, similar to Spark's behavior when
+    * writing to a path. The temporary directory is held until the success
+    * marker is written, so that concurrent writers cannot overwrite each
+    * other's output.
+    */
+  private def writeCompleted(path: String, fileName: String)(write: (FileSystem, Path) => Unit): Unit = {
+    val outputPath = new Path(path)
+    val fs = outputPath.getFileSystem(new Configuration())
+    Using.resource(TemporaryDirectory.claim(fs, outputPath)) { temporary =>
+      val temporaryFile = new Path(temporary.path, s"${UUID.randomUUID()}/$fileName")
+      write(fs, temporaryFile)
+      if !fs.rename(temporaryFile, new Path(outputPath, fileName)) then
+        throw new IOException(s"Failed to move $temporaryFile to $outputPath")
+      fs.create(new Path(outputPath, Dataset.SuccessMarker), false).close()
     }
   }
 
