@@ -4,9 +4,14 @@ import org.scalatest.funsuite.AnyFunSuite
 
 import com.choreograph.tyda.Codec
 import com.choreograph.tyda.Dataset
+import com.choreograph.tyda.RunnerArgs
+import com.choreograph.tyda.iterator.IteratorRunner
 import com.choreograph.tyda.job.CheckpointArg
 import com.choreograph.tyda.job.TydaJob
+import com.choreograph.tyda.job.TydaJobArgs
 import com.choreograph.tyda.job.TydaJobContext
+import com.choreograph.tyda.job.TydaJobContext.Step
+import com.choreograph.tyda.table.ArgsParser
 import com.choreograph.tyda.table.Partitioner
 import com.choreograph.tyda.table.Sink
 import com.choreograph.tyda.table.Source
@@ -127,6 +132,55 @@ object TydaJobSpec {
       write(2)
     }
   }
+
+  object StepsJob extends TydaJob[StepsJob.Args] {
+    final case class Args(
+        source: Source[Model, Partitioner.None],
+        first: Sink[Model, Partitioner.None],
+        firstRead: Source[Model, Partitioner.None],
+        second: Sink[Model, Partitioner.None],
+        secondRead: Source[Model, Partitioner.None],
+        third: Sink[Model, Partitioner.None],
+        independentOutput: Sink[Model, Partitioner.None]
+    )
+
+    def run(args: Args)(using TydaJobContext): Unit = {
+      args.source.read.write(args.first, EmptyTuple)
+      args.firstRead.read.filter(_.name == "a").write(args.second, EmptyTuple)
+      args.firstRead.read.union(args.secondRead.read).write(args.third, EmptyTuple)
+      args.source.read.write(args.independentOutput, EmptyTuple)
+    }
+  }
+
+  object SubqueryStepsJob extends TydaJob[SubqueryStepsJob.Args] {
+    final case class Args(
+        source: Source[Model, Partitioner.None],
+        first: Sink[Model, Partitioner.None],
+        firstRead: Source[Model, Partitioner.None],
+        second: Sink[Model, Partitioner.None]
+    )
+
+    def run(args: Args)(using TydaJobContext): Unit = {
+      args.source.read.write(args.first, EmptyTuple)
+      val firstIsEmpty = !args.firstRead.read.exists
+      args.source.read.where(_ => firstIsEmpty).write(args.second, EmptyTuple)
+    }
+  }
+
+  object CheckpointStepsJob extends TydaJob[CheckpointStepsJob.Args] {
+    final case class Args(
+        source: Source[String, Partitioner.None],
+        checkpoint: CheckpointArg,
+        sink1: Sink[String, Partitioner.None],
+        sink2: Sink[String, Partitioner.None]
+    )
+
+    def run(args: Args)(using TydaJobContext): Unit = {
+      val cp = args.source.read.checkpoint(args.checkpoint)
+      cp.write(args.sink1, EmptyTuple)
+      cp.write(args.sink2, EmptyTuple)
+    }
+  }
 }
 
 class TydaJobSpec extends AnyFunSuite {
@@ -242,6 +296,79 @@ class TydaJobSpec extends AnyFunSuite {
       ))
     }
     assert(e.getMessage().contains("does not match any of the specified partitions"))
+  }
+
+  test("split a job into steps based on the sinks the writes read from") {
+    val steps = StepsJob.steps(StepsJob.Args(
+      source = Source.Path("/data/first-input/"),
+      first = Sink.Path("/data/first"),
+      firstRead = Source.Path("/data/first/"),
+      second = Sink.Path("/data/second/"),
+      secondRead = Source.Path("/data/second/"),
+      third = Sink.Path("/data/third/"),
+      independentOutput = Sink.Path("/data/independent/")
+    ))
+    assert(
+      steps == Seq(
+        Step("first", Seq()),
+        Step("second", Seq("first")),
+        Step("third", Seq("first", "second")),
+        Step("independent-output", Seq())
+      )
+    )
+  }
+
+  test("detect steps read in subqueries") {
+    val steps = SubqueryStepsJob.steps(SubqueryStepsJob.Args(
+      Source.Path("/data/source/"),
+      Sink.Path("/data/first/"),
+      Source.Path("/data/first/"),
+      Sink.Path("/data/second/")
+    ))
+    assert(steps == Seq(Step("first", Seq()), Step("second", Seq("first"))))
+  }
+
+  test("checkpoints are part of the steps reading them") {
+    val steps = CheckpointStepsJob.steps(CheckpointStepsJob.Args(
+      Source.Path("/data/source/"),
+      CheckpointArg.Path("/checkpoints"),
+      Sink.Path("/data/sink1/"),
+      Sink.Path("/data/sink2/")
+    ))
+    assert(steps == Seq(Step("sink1", Seq()), Step("sink2", Seq())))
+  }
+
+  test("run a single step") {
+    var ran = Seq.empty[String]
+    val args = StepsJob.Args(
+      source = Source.Test(Seq(Model("a"))),
+      first = Sink.Test(_ => ran :+= "first"),
+      firstRead = Source.Test(Seq()),
+      second = Sink.Test(_ => ran :+= "second"),
+      secondRead = Source.Test(Seq()),
+      third = Sink.Test(_ => ran :+= "third"),
+      independentOutput = Sink.Test(_ => ran :+= "independent-output")
+    )
+    val context = TydaJobContext(IteratorRunner)
+    StepsJob.run(args)(using context)
+    context.run("independent-output", StepsJob.sourceSinkTraversal.namedSinks(args))
+    assert(ran == Seq("independent-output"))
+  }
+
+  test("throw when running an unknown step") {
+    val args = Job.Args(Source.Test(Seq()), Sink.Test(_ => ()))
+    val context = TydaJobContext(IteratorRunner)
+    Job.run(args)(using context)
+    val e =
+      intercept[IllegalArgumentException](context.run("unknown", Job.sourceSinkTraversal.namedSinks(args)))
+    assert(e.getMessage.contains("available steps: sink"))
+  }
+
+  test("parse the step to run") {
+    assert(
+      ArgsParser.parse[TydaJobArgs](Seq("--runner", "iterator", "--step", "first")) ==
+        Right(TydaJobArgs(RunnerArgs.Iterator, Some("first")))
+    )
   }
 
   test("throw exception on verify failure") {

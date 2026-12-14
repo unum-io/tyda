@@ -4,6 +4,7 @@ import org.slf4j.LoggerFactory
 
 import com.choreograph.tyda.BuildInfo
 import com.choreograph.tyda.Dataset
+import com.choreograph.tyda.Runner
 import com.choreograph.tyda.RunnerArgs
 import com.choreograph.tyda.table.ArgsParser
 import com.choreograph.tyda.table.Partitioner
@@ -11,7 +12,10 @@ import com.choreograph.tyda.table.Partitioner.Creator
 import com.choreograph.tyda.table.Sink
 import com.choreograph.tyda.table.SourceSinkTraversal
 
-final case class TydaJobArgs(runner: RunnerArgs) derives ArgsParser
+/** @param step
+  *   When set only the writes of this step are executed, see [[TydaJob.steps]].
+  */
+final case class TydaJobArgs(runner: RunnerArgs, step: Option[String] = None) derives ArgsParser
 object TydaJobArgs {
   /* Currently we can not define this on RunnerArgs as ArgsParser is defined in tyda-table and runner args in
    * tyda. */
@@ -41,16 +45,35 @@ abstract class TydaJob[JobArgs](using
     logger.info(s"Starting ${getClass.getName.stripSuffix("$")} (${BuildInfo.gitDescribe})")
     if args.contains("--help") then
       Console.println(s"TydaJob options:\n${ArgsParser.help[TydaJobArgs]}\n")
+      Console.println(s"  ${TydaJob
+          .describeStepsFlag}\n    Print the steps of the job as JSON without running it\n")
       Console.println(s"Job ${getClass.getName.stripSuffix("$")} options:\n${ArgsParser.help[JobArgs]}")
       System.exit(0)
 
-    ArgsParser.parse[TydaJobArgs, JobArgs](args.toSeq) match {
+    val describeSteps = args.contains(TydaJob.describeStepsFlag)
+    ArgsParser.parse[TydaJobArgs, JobArgs](args.toSeq.filterNot(_ == TydaJob.describeStepsFlag)) match {
+      case Right((_, jobArgs)) if describeSteps => Console.println(TydaJob.stepsJson(steps(jobArgs)))
       case Right((tydaArgs, jobArgs)) =>
         val context: TydaJobContext = new TydaJobContext(tydaArgs, getClass.getName)
         run(jobArgs)(using context)
-        context.run()
+        tydaArgs.step match {
+          case Some(step) => context.run(step, sourceSinkTraversal.namedSinks(jobArgs))
+          case None => context.run()
+        }
       case Left(error) => throw new IllegalArgumentException(s"Error parsing arguments: ${error.formatted}")
     }
+
+  /** Plans the job without running it and returns the steps it consists of.
+    *
+    * Each sink argument is written by its own step, named after the argument.
+    * Steps can be run independently with `--step <name>`, as long as the steps
+    * they depend on have been run before.
+    */
+  final def steps(cliArgs: JobArgs): Seq[TydaJobContext.Step] = {
+    val context = TydaJobContext(TydaJob.PlanningRunner)
+    run(cliArgs)(using context)
+    context.steps(sourceSinkTraversal.namedSinks(cliArgs))
+  }
 
   extension [T, V, P <: Partitioner: Creator.From[V] as creator](
       dataset: Dataset[T]
@@ -80,4 +103,26 @@ abstract class TydaJob[JobArgs](using
   def run(cliArgs: JobArgs)(using TydaJobContext): Unit
 }
 
-object TydaJob {}
+object TydaJob {
+  private val describeStepsFlag = "--describe-steps"
+
+  private def stepsJson(steps: Seq[TydaJobContext.Step]): String = {
+    def string(s: String): String = s"\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+    steps
+      .map(step =>
+        s"""{"step": ${string(step.name)}, "dependsOn": [${step.dependsOn.map(string).mkString(", ")}]}"""
+      )
+      .mkString("[\n  ", ",\n  ", "\n]")
+  }
+
+  /** Runner used to plan a job, jobs must not depend on data while planning. */
+  private object PlanningRunner extends Runner {
+    private def unsupported: Nothing =
+      throw new UnsupportedOperationException("Jobs can not access data while their steps are planned")
+
+    def execute(ds: Dataset.Action): Unit = unsupported
+    def collect[T](ds: Dataset[T]): Seq[T] = unsupported
+    def explain[T](ds: Dataset[T]): String = unsupported
+    def explain(action: Dataset.Action): String = unsupported
+  }
+}
