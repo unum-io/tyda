@@ -111,6 +111,19 @@ object UserEventStatsJob extends TydaJob[UserEventStatsJob] {
 }
 ```
 
+`write` is an extension method that `TydaJob` provides for datasets inside `run`. Simplified, its signature is:
+
+```scala
+extension [T](dataset: Dataset[T])(using TydaJobContext)
+  def write[V, P <: Partitioner](sink: Sink[T, P], partitionValue: V)(using Partitioner.Creator[V, P]): Unit
+```
+
+The dataset type `T` must match the model of the sink, and the type of `partitionValue` is determined by the sink's
+partitioner: `DatePartition` for a `Partitioner.Hive[DatePartition]` sink and `EmptyTuple` for a `Partitioner.None`
+sink.
+`write` does not write anything immediately. `run` only records the writes, and they are executed in order after `run`
+returns.
+
 Run the job:
 
 ```bash
@@ -175,9 +188,38 @@ without rerunning the parts that already succeeded.
 Each sink argument of the job is written by its own step, named after the argument in the same way as its flags.
 A step depends on another step when it reads from the location the other step writes to.
 
-For example, a job that writes daily statistics and then detects anomalies based on the written statistics:
+For example, a job that writes daily statistics and then detects anomalies based on the written statistics.
+It reuses `Event`, `EventTable` and `DatePartition` from the example above:
 
 ```scala
+import com.choreograph.tyda.Dataset
+import com.choreograph.tyda.Date
+import com.choreograph.tyda.aggregates.count
+import com.choreograph.tyda.job.TydaJob
+import com.choreograph.tyda.job.TydaJobContext
+import com.choreograph.tyda.table.PathTable
+import com.choreograph.tyda.table.Partitioner
+
+final case class DailyStatistics(eventType: String, eventCount: Long)
+final case class Anomaly(eventType: String, eventCount: Long)
+
+object DailyStatisticsTable extends PathTable[DailyStatistics, Partitioner.Hive[DatePartition]] {
+  val prefix = "daily-statistics"
+}
+
+object AnomaliesTable extends PathTable[Anomaly, Partitioner.Hive[DatePartition]] {
+  val prefix = "anomalies"
+}
+
+def computeStatistics(events: Dataset[Event]): Dataset[DailyStatistics] =
+  events
+    .groupBy(event => (eventType = event.eventType))
+    .aggregate(_ => (eventCount = count()))
+    .as[DailyStatistics]
+
+def detectAnomalies(statistics: Dataset[DailyStatistics]): Dataset[Anomaly] =
+  statistics.where(_.eventCount > 1000L).as[Anomaly]
+
 final case class StatsJob(
     date: Date,
     events: EventTable.Source,
