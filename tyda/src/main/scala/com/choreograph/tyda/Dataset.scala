@@ -14,6 +14,7 @@ import com.choreograph.tyda.TreeApi.Control
 import com.choreograph.tyda.TreeApi.StopOrContinue
 import com.choreograph.tyda.functions.coalesce
 import com.choreograph.tyda.functions.explode
+import com.choreograph.tyda.functions.lit
 import com.choreograph.tyda.functions.namedTuple
 import com.choreograph.tyda.functions.seq
 
@@ -468,6 +469,11 @@ sealed trait Dataset[T: Codec] {
     given Codec[U] = other.codec
     Dataset.Join(this, other, CompiledExpr2(condition))
   }
+
+  /** Perform a cross join with another [[Dataset]], returning every pair of
+    * rows.
+    */
+  def crossJoin[U](other: Dataset[U]): Dataset[(T, U)] = join(other, (_, _) => lit(true))
 
   /** Perform a left outer join with another [[Dataset]] using the given join
     * condition.

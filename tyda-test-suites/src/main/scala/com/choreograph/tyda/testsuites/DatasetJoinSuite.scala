@@ -23,6 +23,7 @@ trait DatasetJoinSuite extends DatasetSuite {
   import DatasetSuite.Pair
 
   test[TinyByte, TinyByte, (TinyByte, TinyByte)]("join", (ds1, ds2) => ds1.join(ds2, _ == _))
+  test[TinyByte, TinyByte, (TinyByte, TinyByte)]("crossJoin", (ds1, ds2) => ds1.crossJoin(ds2))
   test[TinyByte, TinyByte, (TinyByte, TinyByte)](
     "join filter on lhs",
     (ds1, ds2) => ds1.where(_ < TinyByte(0)).join(ds2, _ == _)
